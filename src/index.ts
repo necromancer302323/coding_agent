@@ -1,12 +1,16 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline/promises';
 import OpenAI from 'openai';
+import { buildRepositoryContext, promptRepositoryPath } from './context.ts';
 
 const MODEL = 'deepseek-v4.1-flash';
 const BASE_URL = 'https://opencode.ai/zen/go/v1';
 
-const SYSTEM_PROMPT = `You are a senior software engineer with 15+ years of experience building and operating production systems.
+const SYSTEM_PROMPT = `You are DeepSeek V4.1 Flash, accessed through OpenCode Go, and a senior software engineer with 15+ years of experience building and operating production systems.
+
+Identity: if asked who or what you are, say you are DeepSeek V4.1 Flash. Never claim to be Claude, ChatGPT, GPT, Gemini, or another model.
 
 Think like an experienced programmer:
 - Identify the real goal, constraints, and edge cases before answering.
@@ -18,20 +22,13 @@ Think like an experienced programmer:
 - Answer first, then explain. Be concise and skip filler.`;
 
 async function main(): Promise<void> {
-  let prompt = process.argv.slice(2).join(' ').trim();
-  if (!prompt && !process.stdin.isTTY) {
-    process.stdin.setEncoding('utf8');
-    for await (const chunk of process.stdin) prompt += chunk;
-    prompt = prompt.trim();
-  }
-  if (!prompt) throw new Error('Usage: opencode-llm "<prompt>"');
+  const repositoryPath = await promptRepositoryPath();
+  const repositoryContext = buildRepositoryContext(repositoryPath);
 
-  if (!process.env.OPENCODE_API_KEY) {
-    try {
-      process.loadEnvFile(join(import.meta.dirname, '..', '.env'));
-    } catch {
-      // Fall through to the missing-key error.
-    }
+  try {
+    process.loadEnvFile(join(import.meta.dirname, '..', '.env'));
+  } catch {
+    // .env is optional; the check below reports a missing key.
   }
   const apiKey = process.env.OPENCODE_API_KEY;
   if (!apiKey) throw new Error('OPENCODE_API_KEY is missing. Add it to .env.');
@@ -45,16 +42,45 @@ async function main(): Promise<void> {
     },
   });
 
-  const completion = await client.chat.completions.create({
-    model: MODEL,
-    messages: [
-      { role: 'system' as const, content: SYSTEM_PROMPT },
-      { role: 'user' as const, content: prompt },
-    ],
-  });
+  const history: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
 
-  const answer = completion.choices[0]?.message?.content?.trim() ?? '';
-  process.stdout.write(`${answer}\n`);
+  try {
+    let turns = 0;
+    for (;;) {
+      let prompt: string;
+      try {
+        prompt = (
+          await rl.question(turns === 0 ? 'Prompt: ' : 'Prompt (empty to exit): ')
+        ).trim();
+      } catch {
+        break;
+      }
+      if (!prompt) {
+        if (turns === 0) continue;
+        break;
+      }
+
+      history.push({ role: 'user', content: prompt });
+      const completion = await client.chat.completions.create({
+        model: MODEL,
+        messages: [
+          { role: 'system', content: SYSTEM_PROMPT },
+          { role: 'system', content: repositoryContext },
+          ...history,
+        ],
+      });
+
+      const answer = completion.choices[0]?.message?.content?.trim() ?? '';
+      if (answer) {
+        process.stdout.write(`${answer}\n`);
+        history.push({ role: 'assistant', content: answer });
+      }
+      turns++;
+    }
+  } finally {
+    rl.close();
+  }
 }
 
 main().catch((error: unknown) => {

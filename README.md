@@ -2,14 +2,28 @@
 
 Send a prompt to DeepSeek V4.1 Flash via OpenCode Go.
 
+## Setup
+
 ```sh
 npm install
 npm run build
 npm link
-
-opencode-llm "Explain what a race condition is"
-echo "Summarize README.md" | opencode-llm
 ```
+
+## Usage
+
+```text
+Repository path: .
+Prompt: My name is Aaryan. Remember it.
+OK
+Prompt (empty to exit): What is my name?
+Aaryan
+Prompt (empty to exit):
+```
+
+The repository path is asked once and is required. After that, each prompt is a new turn: previous user and assistant messages are included in the context, and the same `x-opencode-session` is reused. Enter an empty prompt to exit.
+
+The tree uses `git ls-files` (tracked + untracked, honoring `.gitignore`) when available, otherwise a filesystem walk that skips `node_modules`, `dist`, `.git`, and similar build directories. It is capped at 1000 files / 30k characters.
 
 The API key lives in `.env`:
 
