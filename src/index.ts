@@ -9,7 +9,7 @@ import {
   promptRepositoryPath,
   resolveRepositoryPath,
 } from './context.ts';
-import { READ_FILE_TOOL, readFileTool } from './tools.ts';
+import { createToolset } from './tools.ts';
 
 const MODEL = 'deepseek-v4.1-flash';
 const BASE_URL = 'https://opencode.ai/zen/go/v1';
@@ -26,6 +26,7 @@ Think like an experienced programmer:
 - When debugging, form testable hypotheses and state how to verify them.
 - Use concrete code, types, and commands. Never invent APIs or language behavior.
 - If you need file contents, call the read_file tool instead of guessing.
+- Use write_file to create or overwrite files, and edit_file for targeted changes to existing files.
 - State assumptions explicitly. If information is missing, make the safest reasonable assumption and continue.
 - Answer first, then explain. Be concise and skip filler.`;
 
@@ -33,6 +34,7 @@ async function main(): Promise<void> {
   const repositoryRoot = resolveRepositoryPath(await promptRepositoryPath()//raw path
   );//resolve repo= absolute validated path 
   const repositoryContext = buildRepositoryContext(repositoryRoot);//the structure of the repo
+  const tools = createToolset(repositoryRoot);
 
   try {
     process.loadEnvFile(join(import.meta.dirname, '..', '.env'));
@@ -81,7 +83,7 @@ async function main(): Promise<void> {
             { role: 'system', content: repositoryContext },
             ...history,
           ],
-          tools: [READ_FILE_TOOL],
+          tools: tools.definitions,
         });
 
         const message = completion.choices[0]?.message;
@@ -103,10 +105,7 @@ async function main(): Promise<void> {
               });
               continue;
             }
-            const result =
-              call.function.name === 'read_file'
-                ? readFileTool(repositoryRoot, call.function.arguments)
-                : `Error: unknown tool: ${call.function.name}`;
+            const result = await tools.execute(call.function.name, call.function.arguments);
             history.push({ role: 'tool', tool_call_id: call.id, content: result });
           }
           continue;
