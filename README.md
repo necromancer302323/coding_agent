@@ -23,6 +23,8 @@ Prompt (empty to exit):
 
 The repository path is asked once and is required. After that, each prompt is a new turn: previous user and assistant messages are included in the context, and the same `x-opencode-session` is reused. Enter an empty prompt to exit.
 
+The model can call `read_file` with a repository-relative path. Tool results are added to the conversation and the model continues from there. Reads are limited to the repository, `.env` is blocked, and files over 1 MB are rejected.
+
 The tree uses `git ls-files` (tracked + untracked, honoring `.gitignore`) when available, otherwise a filesystem walk that skips `node_modules`, `dist`, `.git`, and similar build directories. It is capped at 1000 files / 30k characters.
 
 The API key lives in `.env`:

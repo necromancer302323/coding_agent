@@ -58,7 +58,7 @@ export async function promptRepositoryPath(): Promise<string> {
   }
 }
 
-export function buildRepositoryContext(repositoryPath: string): string {
+export function resolveRepositoryPath(repositoryPath: string): string {
   const expanded =
     repositoryPath === '~'
       ? homedir()
@@ -74,7 +74,10 @@ export function buildRepositoryContext(repositoryPath: string): string {
     throw new Error(`Path does not exist: ${root}`);
   }
   if (!isDirectory) throw new Error(`Not a directory: ${root}`);
+  return root;
+}
 
+export function buildRepositoryContext(root: string): string {
   return (
     `The current repository is ${root}.\n\n` +
     `Repository structure:\n<repository_structure>\n${repositoryTree(root)}\n</repository_structure>\n\n` +

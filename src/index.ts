@@ -3,10 +3,17 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import OpenAI from 'openai';
-import { buildRepositoryContext, promptRepositoryPath } from './context.ts';
+import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions';
+import {
+  buildRepositoryContext,
+  promptRepositoryPath,
+  resolveRepositoryPath,
+} from './context.ts';
+import { READ_FILE_TOOL, readFileTool } from './tools.ts';
 
 const MODEL = 'deepseek-v4.1-flash';
 const BASE_URL = 'https://opencode.ai/zen/go/v1';
+const MAX_TOOL_STEPS = 8;
 
 const SYSTEM_PROMPT = `You are DeepSeek V4.1 Flash, accessed through OpenCode Go, and a senior software engineer with 15+ years of experience building and operating production systems.
 
@@ -18,12 +25,14 @@ Think like an experienced programmer:
 - Weigh correctness, readability, complexity, performance, security, and failure modes.
 - When debugging, form testable hypotheses and state how to verify them.
 - Use concrete code, types, and commands. Never invent APIs or language behavior.
+- If you need file contents, call the read_file tool instead of guessing.
 - State assumptions explicitly. If information is missing, make the safest reasonable assumption and continue.
 - Answer first, then explain. Be concise and skip filler.`;
 
 async function main(): Promise<void> {
-  const repositoryPath = await promptRepositoryPath();
-  const repositoryContext = buildRepositoryContext(repositoryPath);
+  const repositoryRoot = resolveRepositoryPath(await promptRepositoryPath()//raw path
+  );//resolve repo= absolute validated path 
+  const repositoryContext = buildRepositoryContext(repositoryRoot);//the structure of the repo
 
   try {
     process.loadEnvFile(join(import.meta.dirname, '..', '.env'));
@@ -42,7 +51,7 @@ async function main(): Promise<void> {
     },
   });
 
-  const history: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+  const history: ChatCompletionMessageParam[] = [];
   const rl = createInterface({ input: process.stdin, output: process.stdout });
 
   try {
@@ -62,20 +71,57 @@ async function main(): Promise<void> {
       }
 
       history.push({ role: 'user', content: prompt });
-      const completion = await client.chat.completions.create({
-        model: MODEL,
-        messages: [
-          { role: 'system', content: SYSTEM_PROMPT },
-          { role: 'system', content: repositoryContext },
-          ...history,
-        ],
-      });
 
-      const answer = completion.choices[0]?.message?.content?.trim() ?? '';
-      if (answer) {
-        process.stdout.write(`${answer}\n`);
-        history.push({ role: 'assistant', content: answer });
+      let answer = '';
+      for (let step = 0; step < MAX_TOOL_STEPS; step++) {
+        const completion = await client.chat.completions.create({
+          model: MODEL,
+          messages: [
+            { role: 'system', content: SYSTEM_PROMPT },
+            { role: 'system', content: repositoryContext },
+            ...history,
+          ],
+          tools: [READ_FILE_TOOL],
+        });
+
+        const message = completion.choices[0]?.message;
+        if (!message) break;
+
+        if (message.tool_calls?.length) {
+          history.push({
+            role: 'assistant',
+            content: message.content ?? null,
+            tool_calls: message.tool_calls,
+          });
+
+          for (const call of message.tool_calls) {
+            if (call.type !== 'function') {
+              history.push({
+                role: 'tool',
+                tool_call_id: call.id,
+                content: `Error: unsupported tool type: ${call.type}`,
+              });
+              continue;
+            }
+            const result =
+              call.function.name === 'read_file'
+                ? readFileTool(repositoryRoot, call.function.arguments)
+                : `Error: unknown tool: ${call.function.name}`;
+            history.push({ role: 'tool', tool_call_id: call.id, content: result });
+          }
+          continue;
+        }
+
+        answer = message.content?.trim() ?? '';
+        break;
       }
+
+      if (!answer) {
+        process.stdout.write('No answer returned.\n');
+        break;
+      }
+      process.stdout.write(`${answer}\n`);
+      history.push({ role: 'assistant', content: answer });
       turns++;
     }
   } finally {
