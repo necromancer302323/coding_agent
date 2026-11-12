@@ -1,7 +1,7 @@
 {
   "name": "opencode-llm",
   "version": "0.1.0",
-  "description": "Send a prompt to DeepSeek V4.1 Flash via OpenCode Go",
+  "description": "Coding agent powered by Claude",
   "type": "module",
   "bin": {
     "opencode-llm": "./dist/index.js"
@@ -18,11 +18,11 @@
     "start": "node dist/index.js",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
-  "dependencies": {
-    "openai": "^7.50.0"
-  },
   "devDependencies": {
     "@types/node": "^26.0.0",
     "typescript": "^5.9.0"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.6.0"
   }
 }
