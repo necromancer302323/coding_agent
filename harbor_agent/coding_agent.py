@@ -1,8 +1,8 @@
-"""Harbor agent adapter for the opencode-llm CLI in this repository.
+"""Harbor agent adapter for the coding_agent CLI in this repository.
 
 Usage:
     PYTHONPATH=$PWD harbor run ... \
-        --agent harbor_agent.opencode_llm:OpenCodeLlmAgent \
+        --agent harbor_agent.coding_agent:CodingAgent \
         --ae ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY" --ae ANTHROPIC_MODEL="$MODEL"
 """
 
@@ -19,16 +19,16 @@ from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-REMOTE_ROOT = "/tmp/opencode-llm"
+REMOTE_ROOT = "/tmp/coding_agent"
 
 
-class OpenCodeLlmAgent(BaseInstalledAgent):
+class CodingAgent(BaseInstalledAgent):
     capabilities = AgentCapabilities()
 
     @staticmethod
     @override
     def name() -> str:
-        return "opencode-llm"
+        return "coding_agent"
 
     @override
     def version(self) -> str | None:
@@ -68,7 +68,7 @@ class OpenCodeLlmAgent(BaseInstalledAgent):
         environment: BaseEnvironment,
         context: AgentContext,
     ) -> None:
-        log_path = f"{self.environment_logs_dir}/opencode-llm.txt"
+        log_path = f"{self.environment_logs_dir}/coding_agent.txt"
         repo_dir = (
             'REPO=/app; [ -d "$REPO" ] || REPO=/; '
         )

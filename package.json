@@ -1,10 +1,10 @@
 {
-  "name": "opencode-llm",
+  "name": "coding_agent",
   "version": "0.1.0",
   "description": "Coding agent powered by Claude",
   "type": "module",
   "bin": {
-    "opencode-llm": "./dist/index.js"
+    "coding_agent": "./dist/index.js"
   },
   "files": [
     "dist"

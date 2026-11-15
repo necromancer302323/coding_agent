@@ -1,4 +1,4 @@
-# opencode-llm
+# coding_agent
 
 A small coding agent powered by Claude. It uses `claude-opus-5-5` unless `ANTHROPIC_MODEL` is set.
 
@@ -64,10 +64,10 @@ export MODEL=claude-haiku-5-5
 
 # this harness
 harbor run -d terminal-bench@2.0 \
-  --agent harbor_agent.opencode_llm:OpenCodeLlmAgent \
+  --agent harbor_agent.coding_agent:CodingAgent \
   --ae ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY" --ae ANTHROPIC_MODEL="$MODEL" \
   -i fix-git -i cobol-modernization -i log-summary-date-ranges -i kv-store-grpc \
-  -n 2 -o jobs/opencode-llm
+  -n 2 -o jobs/coding_agent
 
 # pi
 harbor run -d terminal-bench@2.0 -a pi -m "anthropic/$MODEL" \
@@ -78,4 +78,4 @@ harbor run -d terminal-bench@2.0 -a pi -m "anthropic/$MODEL" \
 harbor view jobs
 ```
 
-`harbor_agent/opencode_llm.py` installs Node 22 via nvm, copies `dist/` and `package.json` into `/tmp/opencode-llm`, and runs the CLI with the task instruction against `/app`. Per-trial output lands in `agent/opencode-llm.txt`.
+`harbor_agent/coding_agent.py` installs Node 22 via nvm, copies `dist/` and `package.json` into `/tmp/coding_agent`, and runs the CLI with the task instruction against `/app`. Per-trial output lands in `agent/coding_agent.txt`.

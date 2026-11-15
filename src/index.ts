@@ -32,7 +32,7 @@ interface CliArgs {
   prompt?: string;
 }
 
-const USAGE = `Usage: opencode-llm [--repo <path>] [--prompt <text>]
+const USAGE = `Usage: coding_agent [--repo <path>] [--prompt <text>]
 
 Without flags, starts the interactive prompt (requires a TTY).
   --repo <path>     repository root to operate on
