@@ -1,17 +1,15 @@
 #!/usr/bin/env node
-import { join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
-import Anthropic from '@anthropic-ai/sdk';
+import { generateText, stepCountIs } from 'ai';
+import type { ModelMessage, ToolSet } from 'ai';
+import { MODEL } from './claude-cli-model.ts';
 import {
   buildRepositoryContext,
   promptRepositoryPath,
   resolveRepositoryPath,
 } from './context.ts';
 import { createToolset } from './tools.ts';
-import type { Toolset } from './tools.ts';
 
-const DEFAULT_MODEL = 'claude-opus-5-5';
-const MAX_TOKENS = 16000;
 const MAX_TOOL_STEPS = 50;
 
 const SYSTEM_PROMPT = `You are a senior software engineer with 15+ years of experience building and operating production systems.
@@ -62,56 +60,26 @@ function parseArgs(argv: string[]): CliArgs {
 }
 
 async function runTurn(
-  client: Anthropic,
-  model: string,
-  tools: Toolset,
-  repositoryContext: string,
-  history: Anthropic.MessageParam[],
+  tools: ToolSet,
+  system: string,
+  history: ModelMessage[],
   prompt: string,
 ): Promise<string> {
   history.push({ role: 'user', content: prompt });
 
-  for (let step = 0; step < MAX_TOOL_STEPS; step++) {
-    const response = await client.messages.create({
-      model,
-      max_tokens: MAX_TOKENS,
-      cache_control: { type: 'ephemeral' },
-      system: [
-        { type: 'text', text: SYSTEM_PROMPT },
-        { type: 'text', text: repositoryContext },
-      ],
-      messages: history,
-      tools: tools.definitions,
-    });
+  const result = await generateText({
+    model: MODEL,
+    system,
+    messages: history,
+    tools,
+    stopWhen: stepCountIs(MAX_TOOL_STEPS),
+  });
+  history.push(...result.responseMessages);
 
-    if (response.stop_reason === 'tool_use') {
-      // Keep the full content so thinking blocks are passed back unchanged.
-      history.push({ role: 'assistant', content: response.content });
-
-      const results: Anthropic.ToolResultBlockParam[] = [];
-      for (const block of response.content) {
-        if (block.type !== 'tool_use') continue;
-        const result = await tools.execute(block.name, JSON.stringify(block.input));
-        results.push({ type: 'tool_result', tool_use_id: block.id, content: result });
-      }
-      history.push({ role: 'user', content: results });
-      continue;
-    }
-
-    if (response.stop_reason !== 'end_turn') {
-      process.stderr.write(`Model stopped: ${response.stop_reason}\n`);
-    }
-
-    const answer = response.content
-      .flatMap((block) => (block.type === 'text' ? [block.text] : []))
-      .join('')
-      .trim();
-    if (answer) history.push({ role: 'assistant', content: response.content });
-    return answer;
+  if (result.finishReason === 'tool-calls') {
+    process.stderr.write(`Stopped after ${MAX_TOOL_STEPS} tool steps.\n`);
   }
-
-  process.stderr.write(`Stopped after ${MAX_TOOL_STEPS} tool steps.\n`);
-  return '';
+  return result.text.trim();
 }
 
 async function main(): Promise<void> {
@@ -125,22 +93,11 @@ async function main(): Promise<void> {
   );
   const repositoryContext = buildRepositoryContext(repositoryRoot);
   const tools = createToolset(repositoryRoot);
-
-  try {
-    process.loadEnvFile(join(import.meta.dirname, '..', '.env'));
-  } catch {
-    // .env is optional; the check below reports a missing key.
-  }
-  const apiKey = process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) throw new Error('ANTHROPIC_API_KEY is missing. Add it to .env.');
-
-  const client = new Anthropic({ apiKey });
-  const model = process.env.ANTHROPIC_MODEL || DEFAULT_MODEL;
-
-  const history: Anthropic.MessageParam[] = [];
+  const system = `${SYSTEM_PROMPT}\n\n${repositoryContext}`;
+  const history: ModelMessage[] = [];
 
   if (args.prompt !== undefined) {
-    const answer = await runTurn(client, model, tools, repositoryContext, history, args.prompt);
+    const answer = await runTurn(tools, system, history, args.prompt);
     if (!answer) {
       process.stdout.write('No answer returned.\n');
       process.exitCode = 1;
@@ -168,7 +125,7 @@ async function main(): Promise<void> {
         break;
       }
 
-      const answer = await runTurn(client, model, tools, repositoryContext, history, prompt);
+      const answer = await runTurn(tools, system, history, prompt);
       if (!answer) {
         process.stdout.write('No answer returned.\n');
         break;

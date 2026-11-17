@@ -23,6 +23,7 @@
     "typescript": "^5.9.0"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^1.6.0"
+    "@ai-sdk/provider": "^4.0.38",
+    "ai": "^7.0.173"
   }
 }

@@ -3,7 +3,10 @@
 Usage:
     PYTHONPATH=$PWD harbor run ... \
         --agent harbor_agent.coding_agent:CodingAgent \
-        --ae ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY" --ae ANTHROPIC_MODEL="$MODEL"
+        --ae CLAUDE_CODE_OAUTH_TOKEN="$CLAUDE_CODE_OAUTH_TOKEN"
+
+The CLI calls `claude -p` for every model step, so Claude Code is installed in the
+container and authenticates with a subscription token from `claude setup-token`.
 """
 
 from __future__ import annotations
@@ -46,7 +49,8 @@ class CodingAgent(BaseInstalledAgent):
                 f"{nvm_node_install_snippet()}; "
                 "fi; "
                 'if [ -s "$HOME/.nvm/nvm.sh" ]; then . "$HOME/.nvm/nvm.sh"; fi; '
-                "node --version && npm --version"
+                "node --version && npm --version && "
+                "npm install -g --no-fund --no-audit @anthropic-ai/claude-code && claude --version"
             ),
             timeout_sec=420,
         )
