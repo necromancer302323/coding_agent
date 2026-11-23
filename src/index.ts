@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { createInterface } from 'node:readline/promises';
 import { generateText, stepCountIs } from 'ai';
 import type { ModelMessage, ToolSet } from 'ai';
 import { MODEL } from './claude-cli-model.ts';
@@ -8,6 +7,7 @@ import {
   promptRepositoryPath,
   resolveRepositoryPath,
 } from './context.ts';
+import { createPromptReader } from './prompt-reader.ts';
 import { createToolset } from './tools.ts';
 
 const MAX_TOOL_STEPS = 50;
@@ -59,6 +59,18 @@ function parseArgs(argv: string[]): CliArgs {
   return args;
 }
 
+const TRACE_PREVIEW_CHARS = 200;
+
+// Tool traces go to stderr so stdout stays clean for --prompt answers.
+function trace(line: string): void {
+  process.stderr.write(`[tool] ${line}\n`);
+}
+
+function preview(value: unknown): string {
+  const text = typeof value === 'string' ? value : JSON.stringify(value) ?? String(value);
+  return text.length > TRACE_PREVIEW_CHARS ? `${text.slice(0, TRACE_PREVIEW_CHARS)}…` : text;
+}
+
 async function runTurn(
   tools: ToolSet,
   system: string,
@@ -73,6 +85,14 @@ async function runTurn(
     messages: history,
     tools,
     stopWhen: stepCountIs(MAX_TOOL_STEPS),
+    onToolExecutionStart: ({ toolCall }) => {
+      trace(`→ ${toolCall.toolName} ${preview(toolCall.input)}`);
+    },
+    onToolExecutionEnd: ({ toolCall, toolOutput, toolExecutionMs }) => {
+      const status =
+        toolOutput.type === 'tool-error' ? `error: ${preview(String(toolOutput.error))}` : 'ok';
+      trace(`← ${toolCall.toolName} ${status} (${Math.round(toolExecutionMs)}ms)`);
+    },
   });
   history.push(...result.responseMessages);
 
@@ -91,7 +111,10 @@ async function main(): Promise<void> {
   const repositoryRoot = resolveRepositoryPath(
     args.repo ?? (await promptRepositoryPath()),
   );
+  //gives back the file structure of the repo
   const repositoryContext = buildRepositoryContext(repositoryRoot);
+  // Exactly what goes into the system prompt; built once, sent on every step.
+  process.stderr.write(`[context]\n${repositoryContext}\n[/context]\n`);
   const tools = createToolset(repositoryRoot);
   const system = `${SYSTEM_PROMPT}\n\n${repositoryContext}`;
   const history: ModelMessage[] = [];
@@ -107,19 +130,14 @@ async function main(): Promise<void> {
     return;
   }
 
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const reader = createPromptReader();
 
   try {
     let turns = 0;
     for (;;) {
-      let prompt: string;
-      try {
-        prompt = (
-          await rl.question(turns === 0 ? 'Prompt: ' : 'Prompt (empty to exit): ')
-        ).trim();
-      } catch {
-        break;
-      }
+      const raw = await reader.ask(turns === 0 ? 'Prompt: ' : 'Prompt (empty to exit): ');
+      if (raw === null) break;
+      const prompt = raw.trim();
       if (!prompt) {
         if (turns === 0) continue;
         break;
@@ -134,7 +152,7 @@ async function main(): Promise<void> {
       turns++;
     }
   } finally {
-    rl.close();
+    reader.close();
   }
 }
 

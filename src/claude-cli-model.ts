@@ -12,7 +12,7 @@ import type {
 // the CLI is logged into instead of an API key. Tool calls are emulated via --json-schema.
 
 const MODEL_ID = process.env.ANTHROPIC_MODEL || 'claude-opus-5-5';
-
+//gives me the barebone model
 const FLAGS = [
   '-p',
   '--model', MODEL_ID,
