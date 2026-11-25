@@ -39,12 +39,14 @@ type CliResult = {
   result?: string;
   structured_output?: unknown;
   stop_reason?: string;
-  usage?: {
-    input_tokens?: number;
-    output_tokens?: number;
-    cache_read_input_tokens?: number;
-    cache_creation_input_tokens?: number;
-  };
+  usage?: CliUsage & { iterations?: CliUsage[] };
+};
+
+type CliUsage = {
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_input_tokens?: number;
+  cache_creation_input_tokens?: number;
 };
 
 const withoutDialect = ({ $schema, ...schema }: { $schema?: string }) => schema;
@@ -148,7 +150,11 @@ export const MODEL: LanguageModelV4 = {
         ? String(turns[0].content)
         : `Conversation so far as JSON, oldest first. Write the assistant's next turn.\n${JSON.stringify(turns)}`;
 
-    const { result, structured_output, stop_reason, usage = {} } = await runClaude(system, input, schema, abortSignal);
+    const { result, structured_output, stop_reason, usage: cliUsage = {} } = await runClaude(system, input, schema, abortSignal);
+    // One `claude -p` run can make several API calls (e.g. structured-output retries), and its
+    // top-level usage sums them. The last iteration is the final API call in this run, whose
+    // output we return as this step's content.
+    const usage = cliUsage.iterations?.at(-1) ?? cliUsage;
     const reply = functionTools.length > 0 ? (structured_output as Reply) : undefined;
     const text = reply ? reply.text : schema ? JSON.stringify(structured_output) : result;
     const calls = reply?.tool_calls ?? [];
@@ -169,6 +175,7 @@ export const MODEL: LanguageModelV4 = {
       content,
       finishReason: { unified: calls.length > 0 ? 'tool-calls' : 'stop', raw: stop_reason },
       usage: {
+        //total tokens=inputTokens
         inputTokens: { total: noCache + cacheRead + cacheWrite, noCache, cacheRead, cacheWrite },
         outputTokens: { total: usage.output_tokens, text: undefined, reasoning: undefined },
       },
