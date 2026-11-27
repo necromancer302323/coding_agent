@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import type {
   LanguageModelV4,
   LanguageModelV4CallOptions,
@@ -9,7 +10,12 @@ import type {
 } from '@ai-sdk/provider';
 
 // Runs each model step through `claude -p`, so calls bill to the Claude subscription
-// the CLI is logged into instead of an API key. Tool calls are emulated via --json-schema.
+// the CLI is logged into instead of an API key.
+//
+// Tools are native: the agent's tools are declared to `claude -p` through a stub MCP server
+// (stub-mcp.ts) that never runs them. `--max-turns 1` stops claude after the model's first
+// reply, the tool_use blocks are read from the stream-json output, and the AI SDK loop runs
+// the tools and sends the results back on the next step.
 
 const MODEL_ID = process.env.ANTHROPIC_MODEL || 'claude-opus-5-5';
 //gives me the barebone model
@@ -17,7 +23,6 @@ const FLAGS = [
   '-p',
   '--model', MODEL_ID,
   '--effort', 'medium',
-  '--output-format', 'json',
   '--tools', '',
   '--strict-mcp-config',
   '--setting-sources', '',
@@ -25,13 +30,20 @@ const FLAGS = [
   '--no-session-persistence',
 ];
 
+const MCP_SERVER = 'harness';
+const MCP_PREFIX = `mcp__${MCP_SERVER}__`;
+const STUB_MCP_PATH = fileURLToPath(new URL('./stub-mcp.js', import.meta.url));
+
 const CLI_NOTE =
   'The CLI that runs you adds an account email and environment details to this conversation. They belong to the machine running this program, not to the person you are talking to, so never use or repeat them.';
 
 const TOOL_NOTE =
-  'Answer through StructuredOutput. Put your message to the user in text. To run tools, list them in tool_calls; each result comes back as a "tool" entry and you get another turn. Leave tool_calls empty once you are done.';
+  `Your tools are named ${MCP_PREFIX}<name>. Call them directly when you need them. Each call is run by the agent and its result comes back in the next turn, where the conversation JSON lists earlier calls and their results as "tool_calls" and "tool" entries under the short tool names. Keep working with tools until the task is done, then reply without calling a tool.`;
 
-type Reply = { text?: string; tool_calls?: Array<{ name: string; input: unknown }> };
+type ToolCall = { name: string; input: unknown };
+type Reply = { text?: string; tool_calls?: ToolCall[] };
+type ContentBlock = { type: string; text?: string; name?: string; input?: unknown };
+type StreamEvent = { type: string; message?: { content?: ContentBlock[] } } & Partial<CliResult>;
 
 type CliResult = {
   is_error: boolean;
@@ -72,31 +84,57 @@ function transcript(prompt: LanguageModelV4Prompt) {
   });
 }
 
-function replySchema(tools: LanguageModelV4FunctionTool[]) {
-  return {
-    type: 'object',
-    properties: {
-      text: { type: 'string' },
-      tool_calls: {
-        type: 'array',
-        items: {
-          anyOf: tools.map(({ name, description, inputSchema }) => ({
-            type: 'object',
-            description,
-            properties: { name: { const: name }, input: withoutDialect(inputSchema) },
-            required: ['name', 'input'],
-            additionalProperties: false,
-          })),
-        },
+// Flags that hand the tools to claude as native MCP tools and stop it after the first reply.
+function toolArgs(tools: LanguageModelV4FunctionTool[]): string[] {
+  const definitions = tools.map(({ name, description, inputSchema }) => ({
+    name,
+    description: description ?? '',
+    inputSchema: withoutDialect(inputSchema),
+  }));
+  const config = {
+    mcpServers: {
+      [MCP_SERVER]: {
+        command: 'node',
+        args: [STUB_MCP_PATH],
+        env: { TOOLS_JSON_B64: Buffer.from(JSON.stringify(definitions)).toString('base64') },
       },
     },
-    required: ['text', 'tool_calls'],
-    additionalProperties: false,
   };
+  return [
+    '--mcp-config', JSON.stringify(config),
+    '--allowedTools', tools.map(({ name }) => MCP_PREFIX + name).join(','),
+    '--max-turns', '1',
+    '--output-format', 'stream-json',
+    '--verbose',
+  ];
 }
 
-async function runClaude(system: string, input: string, schema: object | undefined, signal?: AbortSignal) {
-  const args = [...FLAGS, '--system-prompt', system, ...(schema ? ['--json-schema', JSON.stringify(schema)] : [])];
+// The model's reply from a stream-json run: its text and the native tool_use blocks.
+function parseStream(stdout: string, exitCode: number | null, stderr: string): CliResult & Reply {
+  const events = stdout.split('\n').flatMap((line): StreamEvent[] => {
+    try {
+      return line.trim() ? [JSON.parse(line)] : [];
+    } catch {
+      return [];
+    }
+  });
+  const result = events.findLast((event) => event.type === 'result');
+  if (!result) throw new Error(`claude -p exited ${exitCode}: ${(stderr || stdout).trim().slice(-2000)}`);
+  // error_max_turns is expected: --max-turns 1 stops claude right after the model calls a tool.
+  if (result.is_error && result.subtype !== 'error_max_turns') {
+    throw new Error(`claude -p ${result.subtype}: ${result.result ?? ''}`);
+  }
+  const blocks = events.flatMap((event) => (event.type === 'assistant' ? (event.message?.content ?? []) : []));
+  const text = blocks.flatMap((block) => (block.type === 'text' && block.text ? [block.text] : [])).join('\n');
+  const tool_calls = blocks.flatMap((block): ToolCall[] =>
+    block.type === 'tool_use' && block.name?.startsWith(MCP_PREFIX)
+      ? [{ name: block.name.slice(MCP_PREFIX.length), input: block.input ?? {} }]
+      : [],
+  );
+  return { ...(result as CliResult), text, tool_calls };
+}
+
+async function runClaude(args: string[], input: string, signal?: AbortSignal) {
   const proc = spawn('claude', args, {
     cwd: tmpdir(),
     env: { ...process.env, CLAUDE_CODE_ATTRIBUTION_HEADER: '0' },
@@ -113,7 +151,10 @@ async function runClaude(system: string, input: string, schema: object | undefin
     proc.stdin.end(input);
   });
   signal?.throwIfAborted();
+  return { stdout, stderr, exitCode };
+}
 
+function parseJson(stdout: string, exitCode: number | null, stderr: string, schema: object | undefined): CliResult {
   let result: CliResult;
   try {
     result = JSON.parse(stdout);
@@ -134,11 +175,9 @@ export const MODEL: LanguageModelV4 = {
   async doGenerate({ prompt, tools, responseFormat, abortSignal }: LanguageModelV4CallOptions) {
     const functionTools = (tools ?? []).filter((tool): tool is LanguageModelV4FunctionTool => tool.type === 'function');
     const schema =
-      functionTools.length > 0
-        ? replySchema(functionTools)
-        : responseFormat?.type === 'json' && responseFormat.schema
-          ? withoutDialect(responseFormat.schema)
-          : undefined;
+      functionTools.length === 0 && responseFormat?.type === 'json' && responseFormat.schema
+        ? withoutDialect(responseFormat.schema)
+        : undefined;
     const system = [
       ...prompt.flatMap((message) => (message.role === 'system' ? [message.content] : [])),
       ...(functionTools.length > 0 ? [TOOL_NOTE] : []),
@@ -150,12 +189,20 @@ export const MODEL: LanguageModelV4 = {
         ? String(turns[0].content)
         : `Conversation so far as JSON, oldest first. Write the assistant's next turn.\n${JSON.stringify(turns)}`;
 
-    const { result, structured_output, stop_reason, usage: cliUsage = {} } = await runClaude(system, input, schema, abortSignal);
-    // One `claude -p` run can make several API calls (e.g. structured-output retries), and its
-    // top-level usage sums them. The last iteration is the final API call in this run, whose
-    // output we return as this step's content.
+    const withTools = functionTools.length > 0;
+    const args = [
+      ...FLAGS,
+      '--system-prompt', system,
+      ...(withTools ? toolArgs(functionTools) : ['--output-format', 'json']),
+      ...(schema ? ['--json-schema', JSON.stringify(schema)] : []),
+    ];
+    const { stdout, stderr, exitCode } = await runClaude(args, input, abortSignal);
+    const parsed = withTools ? parseStream(stdout, exitCode, stderr) : parseJson(stdout, exitCode, stderr, schema);
+    const { result, structured_output, stop_reason, usage: cliUsage = {} } = parsed;
+    // One `claude -p` run can make several API calls, and its top-level usage sums them. The
+    // last iteration is the final API call in this run, whose output we return as this step's content.
     const usage = cliUsage.iterations?.at(-1) ?? cliUsage;
-    const reply = functionTools.length > 0 ? (structured_output as Reply) : undefined;
+    const reply = withTools ? (parsed as Reply) : undefined;
     const text = reply ? reply.text : schema ? JSON.stringify(structured_output) : result;
     const calls = reply?.tool_calls ?? [];
     const content: LanguageModelV4Content[] = [

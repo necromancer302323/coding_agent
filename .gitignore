@@ -3,3 +3,8 @@ dist/
 .env
 *.log
 .DS_Store
+
+# Harbor runs (scripts/harbor-compare.sh)
+jobs/
+.harbor/
+__pycache__/

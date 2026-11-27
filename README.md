@@ -30,6 +30,8 @@ The model can call four tools:
 - `edit_file` — replace an exact `old_text` with `new_text` in an existing file; fails if the match is ambiguous unless `replace_all` is true
 - `run_command` — run a shell command with the repository root as the working directory (`/bin/sh -c`, 120s timeout, output capped at 50k chars)
 
+The tools are native tool calls. Each model step runs `claude -p` with built-in tools off. The four tools are declared through a stub MCP server, `dist/stub-mcp.js`, which never runs them. `--max-turns 1` stops `claude` after the model's reply, the agent reads the `tool_use` blocks from the `stream-json` output and runs the tools itself.
+
 Tool results are added to the conversation and the model continues from there. File tools are limited to the repository; `.env` and `.git` are blocked, and files over 1 MB are rejected. `run_command` currently runs directly without an approval prompt or sandbox.
 
 The tree uses `git ls-files` (tracked + untracked, honoring `.gitignore`) when available, otherwise a filesystem walk that skips `node_modules`, `dist`, `.git`, and similar build directories. It is capped at 1000 files / 30k characters.
@@ -53,6 +55,26 @@ node dist/index.js --repo /app --prompt "Create hello.txt with Hello, world!"
 `--repo` and `--prompt` run one turn, print the answer, and exit (non-zero if the model returned nothing). Without flags the interactive flow above is unchanged. `--repo` must point at the directory the agent should edit; tools refuse paths outside it.
 
 ## Testing with Harbor
+
+### On a Claude subscription (no API key)
+
+`scripts/harbor-compare.sh` runs this harness and pi on the same tasks with the same model (`MODEL`, default `claude-sonnet-5-5`):
+
+```sh
+scripts/harbor-compare.sh tb            # terminal-bench@2.0: 12 tasks x 3 attempts, both agents
+scripts/harbor-compare.sh hi            # harbor-index: first 10 runnable tasks x 1 attempt
+scripts/harbor-compare.sh hi harness    # only this harness (or: pi)
+scripts/harbor-compare.sh hi both -k 3  # extra args go to `harbor run`
+```
+
+It builds `dist/`, starts `harbor_agent/claude_bridge.py` with a new random secret, and stops the bridge when the run ends. The harness reaches the host's logged-in `claude` through the bridge, and pi uses the token in `~/.pi/agent/auth.json`; run `pi` once first if that token is close to expiring. Results go to `jobs/coding_agent/` and `jobs/pi/`, logs to `jobs/logs/`. Open them with `harbor view jobs`.
+
+Notes for `hi`:
+- The 5 `gaia2-*` tasks are excluded because they need MCP servers. Tasks whose verifier needs `no-network` are excluded too, because local Docker can't enforce it. The full list is in `harbor_agent/harbor-index-excludes.txt`.
+- The images are x86-only, so on Apple Silicon they run under emulation (`DOCKER_DEFAULT_PLATFORM=linux/amd64`). Keep about 20 GB of disk free.
+- `hle-*` tasks are graded by an LLM judge that needs an API key. Without one they finish with no reward, but the agent's answer is saved under `artifacts/logs/artifacts/response.txt`, and the reference is in the task's `tests/answer.txt`.
+
+### With an API key
 
 Run from the repository root with Docker running. Both agents use the same model and tasks:
 

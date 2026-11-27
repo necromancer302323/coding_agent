@@ -1,0 +1,36 @@
+# Harbor Index tasks that can't run against this harness on local Docker.
+# scripts/harbor-compare.sh passes each line as `-x <pattern>`.
+
+# Need MCP servers, which the bridged agent doesn't support.
+*gaia2-*
+
+# Verifier needs network_mode = "no-network", which local Docker can't enforce.
+harbor-index/gpqadiamond-cope-rearrangement-products
+harbor-index/labbench-count-deg-in-pathway
+harbor-index/labbench-habenula-fluorescence-change
+harbor-index/labbench-highest-auc-neuron-set
+harbor-index/labbench-read-asap2f-step-response
+harbor-index/replicationbench-find-galactic-vz-peaks
+harbor-index/scicode-dna-binding-site-scanner
+harbor-index/scicode-gaussian-beam-through-lens
+harbor-index/scicode-tetrahedron-dos-integral
+harbor-index/skillsbench-model-investment-shock-gdp
+harbor-index/skillsbench-ocr-receipts-to-excel
+harbor-index/sldbench-discover-vocab-scaling-law
+harbor-index/spider2-dbt-airport-arrivals
+harbor-index/spider2-dbt-twilio-messaging
+harbor-index/swebenchpro-fix-file-suffix-chooser
+harbor-index/swebenchpro-fix-teleport-k8s-session-path
+harbor-index/swebenchpro-fix-teleport-mtls-ca-limit
+harbor-index/swebenchpro-improve-process-signal-messages
+harbor-index/swebenchverified-fix-annotate-xy-array-copy
+harbor-index/swebenchverified-fix-django-mti-parent-link
+harbor-index/swebenchverified-fix-django-union-queryset-order
+harbor-index/swebenchverified-fix-span-selector-axes-limits
+harbor-index/swebenchverified-fix-sphinx-literal-nitpick
+harbor-index/swesmith-fix-oauth1-header-params
+harbor-index/swtbenchverified-test-runserver-zero-address
+harbor-index/tb-dna-insert
+harbor-index/tb-make-doom-for-mips
+harbor-index/tb-train-fasttext
+harbor-index/usaco-assign-cows-to-barns
