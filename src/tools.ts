@@ -1,15 +1,28 @@
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { rmSync } from 'node:fs';
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { jsonSchema, tool } from 'ai';
 import type { JSONSchema7, ToolSet } from 'ai';
 
 const MAX_FILE_BYTES = 1_000_000;
-const MAX_CONTENT_CHARS = 100_000;
+// What one tool result may put into the context (~4 chars per token).
+const MAX_CONTENT_CHARS = 40_000;
 const COMMAND_TIMEOUT_MS = 120_000;
-const MAX_COMMAND_OUTPUT = 50_000;
+const MAX_COMMAND_OUTPUT = 20_000; // per stream; longer output is saved to a file
+// Kept in memory (and saved) per stream, so a runaway command can't exhaust memory or disk.
+const MAX_COMMAND_CAPTURE = 10_000_000;
 
 type Args = Record<string, unknown>;
+
+interface ToolContext {
+  root: string;
+  // Full output of commands whose output was cut. Created on first use; read_file may read it.
+  outputDir: string;
+  commandCount: number;
+}
 
 /**
  * Each toolset is bound to one repository root and holds no other shared
@@ -18,22 +31,39 @@ type Args = Record<string, unknown>;
  * are not coordinated.
  */
 export function createToolset(root: string): ToolSet {
+  const ctx: ToolContext = {
+    root,
+    outputDir: join(tmpdir(), `coding-agent-${randomUUID().slice(0, 8)}`),
+    commandCount: 0,
+  };
+  // 'exit' handlers must be synchronous. index.ts turns SIGINT/SIGTERM into an exit so this runs.
+  process.once('exit', () => rmSync(ctx.outputDir, { recursive: true, force: true }));
   return {
     read_file: tool({
       description:
-        'Read a text file from the current repository and return its contents. Works for source, config, and docs such as .ts, .tsx, .js, .jsx, .json, .md, .css, .py. Use a path relative to the repository root.',
+        `Read a text file from the current repository and return its contents. Works for source, config, and docs such as .ts, .tsx, .js, .jsx, .json, .md, .css, .py. Use a path relative to the repository root, or the absolute path of a saved command output. At most ${MAX_CONTENT_CHARS} characters come back per call; a longer file is cut at a line boundary and the result says which offset to pass to read the rest.`,
       inputSchema: jsonSchema<Args>({
         type: 'object',
         properties: {
           path: {
             type: 'string',
-            description: 'Repository-relative file path, e.g. "src/index.ts".',
+            description: 'Repository-relative file path, e.g. "src/index.ts", or a saved command output path.',
+          },
+          offset: {
+            type: 'integer',
+            minimum: 1,
+            description: 'First line to read, 1-based. Defaults to 1.',
+          },
+          limit: {
+            type: 'integer',
+            minimum: 1,
+            description: 'Maximum number of lines to read. Defaults to the rest of the file.',
           },
         },
         required: ['path'],
         additionalProperties: false,
       } as JSONSchema7),
-      execute: (args) => readFileTool(root, args),
+      execute: (args) => readFileTool(ctx, args),
     }),
     write_file: tool({
       description:
@@ -85,7 +115,7 @@ export function createToolset(root: string): ToolSet {
     }),
     run_command: tool({
       description:
-        'Run a shell command with the repository root as the working directory. Returns exit code, stdout, and stderr. Times out after 120 seconds.',
+        `Run a shell command with the repository root as the working directory. Returns exit code, stdout, and stderr. Times out after 120 seconds. A stream longer than ${MAX_COMMAND_OUTPUT} characters shows only its start and end; its full text is saved to a file whose path is given, which read_file can read.`,
       inputSchema: jsonSchema<Args>({
         type: 'object',
         properties: {
@@ -97,28 +127,66 @@ export function createToolset(root: string): ToolSet {
         required: ['command'],
         additionalProperties: false,
       } as JSONSchema7),
-      execute: (args) => runCommandTool(root, args),
+      execute: (args) => runCommandTool(ctx, args),
     }),
   };
 }
 
-export async function readFileTool(root: string, args: Args): Promise<string> {
+export async function readFileTool(ctx: ToolContext, args: Args): Promise<string> {
   try {
-    const target = resolveInsideRepository(root, args.path);
+    const target = resolveReadable(ctx, args.path);
     const stats = await stat(target);
     if (!stats.isFile()) throw new Error(`not a file: ${requestedPath(args.path)}`);
-    if (stats.size > MAX_FILE_BYTES) {
+    if (stats.size > MAX_FILE_BYTES && !isInside(ctx.outputDir, target)) {
       throw new Error(`file is too large (max ${MAX_FILE_BYTES} bytes): ${requestedPath(args.path)}`);
     }
+    const offset = positiveInteger(args.offset, 'offset') ?? 1;
+    const limit = positiveInteger(args.limit, 'limit');
 
     const content = await readFile(target, 'utf8');
     if (content.includes('\0')) throw new Error(`not a text file: ${requestedPath(args.path)}`);
-    return content.length > MAX_CONTENT_CHARS
-      ? `${content.slice(0, MAX_CONTENT_CHARS)}\n... (truncated)`
-      : content;
+    // Whole file asked for and small enough: return it unchanged.
+    if (offset === 1 && limit === undefined && content.length <= MAX_CONTENT_CHARS) return content;
+    return readLines(content, offset, limit);
   } catch (error) {
     return `Error: ${messageOf(error)}`;
   }
+}
+
+// Lines offset..offset+limit-1, cut at a line boundary so the result fits MAX_CONTENT_CHARS,
+// with a footer saying what was shown and where to continue.
+function readLines(content: string, offset: number, limit: number | undefined): string {
+  const lines = content.split('\n');
+  if (content.endsWith('\n')) lines.pop();
+  const total = lines.length;
+  if (offset > total) throw new Error(`offset ${offset} is past the end of the file (${total} lines)`);
+  const end = limit === undefined ? total : Math.min(total, offset + limit - 1);
+
+  let text = '';
+  let last = offset - 1;
+  while (last < end) {
+    const line = `${lines[last]}\n`;
+    if (text.length + line.length > MAX_CONTENT_CHARS) break;
+    text += line;
+    last++;
+  }
+
+  if (last < offset) {
+    // A single line longer than the whole budget (minified code, data files).
+    const line = lines[offset - 1] ?? '';
+    const more = offset < total ? `; call read_file with offset ${offset + 1} for the next line` : '';
+    return `${line.slice(0, MAX_CONTENT_CHARS)}\n... (line ${offset} of ${total} is ${line.length} characters; only the first ${MAX_CONTENT_CHARS} are shown${more})`;
+  }
+  const more = last < total ? `; call read_file with offset ${last + 1} to read more` : '';
+  return `${text}... (lines ${offset}-${last} of ${total}${more})`;
+}
+
+function positiveInteger(value: unknown, name: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+    throw new Error(`"${name}" must be a positive integer`);
+  }
+  return value;
 }
 
 export async function writeFileTool(root: string, args: Args): Promise<string> {
@@ -191,19 +259,36 @@ interface CommandResult {
   stdout: string;
   stderr: string;
   timedOut: boolean;
-  truncated: boolean;
+  // Output went past MAX_COMMAND_CAPTURE and the rest was dropped, even from the saved file.
+  captureLimitHit: boolean;
 }
 
-export async function runCommandTool(root: string, args: Args): Promise<string> {
+export async function runCommandTool(ctx: ToolContext, args: Args): Promise<string> {
   try {
     if (typeof args.command !== 'string' || !args.command.trim()) {
       throw new Error('"command" must be a non-empty string');
     }
-    const result = await runShell(args.command.trim(), root);
-    return formatCommandResult(result);
+    const result = await runShell(args.command.trim(), ctx.root);
+    const id = ++ctx.commandCount;
+    const stdout = await fitOutput(ctx, result.stdout, `command-${id}-stdout.txt`);
+    const stderr = await fitOutput(ctx, result.stderr, `command-${id}-stderr.txt`);
+    return formatCommandResult(result, stdout, stderr);
   } catch (error) {
     return `Error: ${messageOf(error)}`;
   }
+}
+
+// Output that fits is returned as is. Longer output is saved in full to ctx.outputDir, and only
+// its start and end are returned (errors and summaries usually come last), with the file's path.
+async function fitOutput(ctx: ToolContext, output: string, fileName: string): Promise<string> {
+  const text = output.trimEnd();
+  if (text.length <= MAX_COMMAND_OUTPUT) return text;
+  await mkdir(ctx.outputDir, { recursive: true });
+  const file = join(ctx.outputDir, fileName);
+  await writeFile(file, text, 'utf8');
+  const half = MAX_COMMAND_OUTPUT / 2;
+  const omitted = text.length - 2 * half;
+  return `${text.slice(0, half)}\n... (${omitted} characters omitted; full output saved to ${file}, read it with read_file) ...\n${text.slice(-half)}`;
 }
 
 function runShell(command: string, cwd: string): Promise<CommandResult> {
@@ -215,19 +300,19 @@ function runShell(command: string, cwd: string): Promise<CommandResult> {
   });
   let stdout = '';
   let stderr = '';
-  let truncated = false;
+  let captureLimitHit = false;
   let timedOut = false;
   let settled = false;
 
   const append = (current: string, chunk: Buffer): string => {
-    if (current.length >= MAX_COMMAND_OUTPUT) {
-      truncated = true;
+    if (current.length >= MAX_COMMAND_CAPTURE) {
+      captureLimitHit = true;
       return current;
     }
     const next = current + chunk.toString('utf8');
-    if (next.length > MAX_COMMAND_OUTPUT) {
-      truncated = true;
-      return next.slice(0, MAX_COMMAND_OUTPUT);
+    if (next.length > MAX_COMMAND_CAPTURE) {
+      captureLimitHit = true;
+      return next.slice(0, MAX_COMMAND_CAPTURE);
     }
     return next;
   };
@@ -253,7 +338,7 @@ function runShell(command: string, cwd: string): Promise<CommandResult> {
     if (settled) return;
     settled = true;
     clearTimeout(timer);
-    resolve({ code, stdout, stderr, timedOut, truncated });
+    resolve({ code, stdout, stderr, timedOut, captureLimitHit });
   };
 
   child.on('error', (error: Error) => {
@@ -264,15 +349,31 @@ function runShell(command: string, cwd: string): Promise<CommandResult> {
   return promise;
 }
 
-function formatCommandResult(result: CommandResult): string {
+function formatCommandResult(result: CommandResult, stdout: string, stderr: string): string {
   const parts = [
     result.timedOut ? `timed out after ${COMMAND_TIMEOUT_MS}ms` : `exit ${result.code ?? 'null'}`,
   ];
-  if (result.stdout.trim()) parts.push(`stdout:\n${result.stdout.trimEnd()}`);
-  if (result.stderr.trim()) parts.push(`stderr:\n${result.stderr.trimEnd()}`);
+  if (stdout.trim()) parts.push(`stdout:\n${stdout}`);
+  if (stderr.trim()) parts.push(`stderr:\n${stderr}`);
   if (parts.length === 1) parts.push('(no output)');
-  if (result.truncated) parts.push('(output truncated)');
+  if (result.captureLimitHit) {
+    parts.push(`(output past ${MAX_COMMAND_CAPTURE} characters per stream was dropped, also from saved files)`);
+  }
   return parts.join('\n');
+}
+
+// Repository files, plus the saved command outputs (absolute paths inside ctx.outputDir).
+function resolveReadable(ctx: ToolContext, requested: unknown): string {
+  if (typeof requested === 'string' && isAbsolute(requested)) {
+    const target = resolve(requested);
+    if (isInside(ctx.outputDir, target)) return target;
+  }
+  return resolveInsideRepository(ctx.root, requested);
+}
+
+function isInside(dir: string, target: string): boolean {
+  const rel = relative(dir, target);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
 function resolveInsideRepository(root: string, requestedPath: unknown): string {

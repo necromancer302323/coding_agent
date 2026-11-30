@@ -13,9 +13,10 @@ import type {
 // the CLI is logged into instead of an API key.
 //
 // Tools are native: the agent's tools are declared to `claude -p` through a stub MCP server
-// (stub-mcp.ts) that never runs them. `--max-turns 1` stops claude after the model's first
-// reply, the tool_use blocks are read from the stream-json output, and the AI SDK loop runs
-// the tools and sends the results back on the next step.
+// (stub-mcp.ts) that never really runs them. claude does send each call to the stub, which
+// answers with a placeholder, but `--max-turns 1` stops claude before the API call that would
+// show that placeholder to the model. The tool_use blocks are read from the stream-json output,
+// and the AI SDK loop runs the real tools and sends their results back on the next step.
 
 const MODEL_ID = process.env.ANTHROPIC_MODEL || 'claude-opus-5-5';
 //gives me the barebone model
@@ -32,7 +33,8 @@ const FLAGS = [
 
 const MCP_SERVER = 'harness';
 const MCP_PREFIX = `mcp__${MCP_SERVER}__`;
-const STUB_MCP_PATH = fileURLToPath(new URL('./stub-mcp.js', import.meta.url));
+// Same extension as this module: stub-mcp.ts under `npm run dev`, stub-mcp.js from dist/.
+const STUB_MCP_PATH = fileURLToPath(new URL(`./stub-mcp${import.meta.url.endsWith('.ts') ? '.ts' : '.js'}`, import.meta.url));
 
 const CLI_NOTE =
   'The CLI that runs you adds an account email and environment details to this conversation. They belong to the machine running this program, not to the person you are talking to, so never use or repeat them.';
@@ -43,7 +45,12 @@ const TOOL_NOTE =
 type ToolCall = { name: string; input: unknown };
 type Reply = { text?: string; tool_calls?: ToolCall[] };
 type ContentBlock = { type: string; text?: string; name?: string; input?: unknown };
-type StreamEvent = { type: string; message?: { content?: ContentBlock[] } } & Partial<CliResult>;
+type StreamEvent = {
+  type: string;
+  subtype?: string;
+  message?: { content?: ContentBlock[] };
+  mcp_servers?: Array<{ name: string; status: string }>;
+} & Partial<CliResult>;
 
 type CliResult = {
   is_error: boolean;
@@ -118,9 +125,16 @@ function parseStream(stdout: string, exitCode: number | null, stderr: string): C
       return [];
     }
   });
+  // Without the stub server the model has no tools and tends to write fake calls as text.
+  const init = events.find((event) => event.type === 'system' && event.subtype === 'init');
+  const server = init?.mcp_servers?.find(({ name }) => name === MCP_SERVER);
+  if (server && server.status !== 'connected') {
+    throw new Error(`stub MCP server ${STUB_MCP_PATH} is ${server.status}; the model would have no tools`);
+  }
   const result = events.findLast((event) => event.type === 'result');
   if (!result) throw new Error(`claude -p exited ${exitCode}: ${(stderr || stdout).trim().slice(-2000)}`);
-  // error_max_turns is expected: --max-turns 1 stops claude right after the model calls a tool.
+  // error_max_turns is expected: after a tool call (answered by the stub), --max-turns 1 stops
+  // claude before its second API call.
   if (result.is_error && result.subtype !== 'error_max_turns') {
     throw new Error(`claude -p ${result.subtype}: ${result.result ?? ''}`);
   }

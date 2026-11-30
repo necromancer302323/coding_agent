@@ -1,6 +1,7 @@
 // Minimal MCP stdio server that only *declares* the agent's tools so `claude -p` can offer
-// them to the model as native tools. It never runs them: claude-cli-model.ts stops `claude -p`
-// after one turn (--max-turns 1), reads the tool_use blocks, and the agent loop runs the tools.
+// them to the model as native tools. It never really runs them: claude-cli-model.ts limits
+// `claude -p` to one turn (--max-turns 1), reads the tool_use blocks, and the agent loop runs
+// the tools.
 //
 // Tool definitions arrive base64-encoded in TOOLS_JSON_B64: [{ name, description, inputSchema }].
 
@@ -33,7 +34,9 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   } else if (method === 'tools/list') {
     send({ jsonrpc: '2.0', id, result: { tools } });
   } else if (method === 'tools/call') {
-    // Only reached if claude runs the call before hitting --max-turns; the agent loop runs it for real.
+    // Sent on every tool step: claude runs each tool call before --max-turns stops it, so this
+    // must reply or claude waits for it. The placeholder never reaches the model (claude stops
+    // before the next API call) and the agent loop runs the tool for real.
     send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'deferred to the agent loop' }] } });
   } else {
     send({ jsonrpc: '2.0', id, result: {} });

@@ -108,8 +108,10 @@ async function runTurn(
 ): Promise<string> {
   history.push({ role: 'user', content: prompt });
   contextNow = (contextNow ?? estimateTokens(system)) + estimateTokens(prompt);
-  process.stderr.write(`[usage] prompt: context_now ~${contextNow}\n`);
   checkContext();
+
+  // Updated after every API call; reported once when the model returns its final answer.
+  let last = { input: 0, output: 0, toolResults: 0 };
 
   const result = await generateText({
     model: MODEL,
@@ -117,15 +119,14 @@ async function runTurn(
     messages: history,
     tools,
     stopWhen: stepCountIs(MAX_TOOL_STEPS),
-    // Each step is one API call. Its input count is exact; what it produced (reply, tool
-    // calls, tool results) isn't counted yet, so estimate that at ~4 chars per token.
+    // Each step is one API call. Its input and output counts are exact; the tool results it
+    // produced aren't counted until the next call sends them, so estimate those at ~4 chars/token.
     onStepEnd: (step) => {
-      const exact = step.usage.inputTokens ?? 0;
-      const added = estimateTokens(JSON.stringify(step.content));
-      contextNow = exact + added;
-      process.stderr.write(
-        `[usage] call: input ${exact} / context_now ${contextNow} (${exact} exact + ~${added} est.)\n`,
-      );
+      const input = step.usage.inputTokens ?? 0;
+      const output = step.usage.outputTokens ?? 0;
+      const toolResults = step.toolResults.length ? estimateTokens(JSON.stringify(step.toolResults)) : 0;
+      contextNow = input + output + toolResults;
+      last = { input, output, toolResults };
       checkContext();
     },
     onToolExecutionStart: ({ toolCall }) => {
@@ -141,6 +142,11 @@ async function runTurn(
     },
   });
   history.push(...result.responseMessages);
+  process.stderr.write(
+    `[usage] input ${last.input} + output ${last.output}` +
+      (last.toolResults ? ` + ~${last.toolResults} tool results (est.)` : '') +
+      ` = context_now ${contextNow}\n`,
+  );
 
   if (result.finishReason === 'tool-calls') {
     process.stderr.write(`Stopped after ${MAX_TOOL_STEPS} tool steps.\n`);
@@ -160,7 +166,6 @@ async function main(): Promise<void> {
   //gives back the file structure of the repo
   const repositoryContext = buildRepositoryContext(repositoryRoot);
   // Exactly what goes into the system prompt; built once, sent on every step.
-  process.stderr.write(`[context]\n${repositoryContext}\n[/context]\n`);
   const tools = createToolset(repositoryRoot);
   const system = `${SYSTEM_PROMPT}\n\n${repositoryContext}`;
   const history: ModelMessage[] = [];
@@ -201,6 +206,11 @@ async function main(): Promise<void> {
     reader.close();
   }
 }
+
+// By default a signal kills node without running 'exit' handlers (which delete saved command
+// output); exiting explicitly runs them. 128 + signal number is the usual shell exit code.
+process.once('SIGINT', () => process.exit(130));
+process.once('SIGTERM', () => process.exit(143));
 
 main().catch((error: unknown) => {
   process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
