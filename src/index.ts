@@ -2,13 +2,15 @@
 import { generateText, stepCountIs } from 'ai';
 import type { ModelMessage, ToolSet } from 'ai';
 import { MODEL } from './claude-cli-model.ts';
+import { compact, estimateTokens } from './compaction.ts';
 import {
   buildRepositoryContext,
   promptRepositoryPath,
   resolveRepositoryPath,
 } from './context.ts';
 import { createPromptReader } from './prompt-reader.ts';
-import { createToolset } from './tools.ts';
+import { readFile } from 'node:fs/promises';
+import { createToolset, newOutputDir, notesPath } from './tools.ts';
 
 const MAX_TOOL_STEPS = 50;
 
@@ -22,6 +24,7 @@ Think like an experienced programmer:
 - Use concrete code, types, and commands. Never invent APIs or language behavior.
 - If you need file contents, call the read_file tool instead of guessing.
 - Use write_file to create or overwrite files, and edit_file for targeted changes to existing files.
+- Keep working notes with update_notes. Write them as soon as a task starts, and update them whenever the user gives a goal, instruction or constraint, or you learn something important or finish a step. Record the goal, every user instruction and constraint in the user's words, key repository facts, decisions, progress and next steps. Older conversation gets summarized to save context, and these notes are what guarantees the important points survive. Skip them only for trivial one-step questions.
 - State assumptions explicitly. If information is missing, make the safest reasonable assumption and continue.
 - Answer first, then explain. Be concise and skip filler.`;
 
@@ -80,8 +83,6 @@ function indent(text: string): string {
   return (text || '(empty)').replace(/^/gm, '    ');
 }
 
-const estimateTokens = (text: string): number => Math.ceil(text.length / 4);
-
 // Running context size: exact input from the last API call plus estimates for anything added
 // since. Before the first call there is nothing exact yet, so the system prompt is estimated too.
 let contextNow: number | undefined;
@@ -91,13 +92,33 @@ const CONTEXT_WINDOW = Number(process.env.CONTEXT_WINDOW ?? 200_000);
 const RESERVED_TOKENS = Number(process.env.RESERVED_TOKENS ?? 17_000);
 const COMPACTION_THRESHOLD = CONTEXT_WINDOW - RESERVED_TOKENS;
 
-// Placeholder: will shrink the conversation history. Does nothing yet.
-function compaction(): void {
-  process.stderr.write(`[compaction] ran (context_now ${contextNow} > ${COMPACTION_THRESHOLD})\n`);
-}
+const overThreshold = (): boolean => contextNow !== undefined && contextNow > COMPACTION_THRESHOLD;
 
-function checkContext(): void {
-  if (contextNow !== undefined && contextNow > COMPACTION_THRESHOLD) compaction();
+// Summarizes the older messages (see compaction.ts). The system prompt and tools aren't in
+// `messages`; they go with every call, so after compaction the model gets them unchanged plus
+// the summary and the recent tail. Returns the new messages, or undefined if nothing changed.
+async function compaction(
+  system: string,
+  messages: ModelMessage[],
+  outputDir: string,
+): Promise<ModelMessage[] | undefined> {
+  const before = contextNow;
+  // The agent's own notes (update_notes), if it wrote any: they mark what must survive.
+  const notes = await readFile(notesPath(outputDir), 'utf8').catch(() => undefined);
+  const result = await compact(MODEL, messages, outputDir, notes, notesPath(outputDir));
+  if (!result) {
+    process.stderr.write(`[compaction] skipped: nothing older than the recent tail to summarize\n`);
+    return undefined;
+  }
+  // `system` isn't added to the messages on purpose: generateText gets it separately on every
+  // call and puts it first, so the model sees system prompt -> summary -> recent tail. Adding it
+  // here as well would send it twice. Estimated until the next call reports the exact input size.
+  contextNow = estimateTokens(system) + estimateTokens(JSON.stringify(result.messages));
+  process.stderr.write(
+    `[compaction] summarized ${result.summarizedCount} messages: context_now ${before} -> ~${contextNow}` +
+      ` (transcript: ${result.transcriptPath}; notes: ${notes ? `${notes.length} chars` : 'none'})\n`,
+  );
+  return result.messages;
 }
 
 async function runTurn(
@@ -105,13 +126,20 @@ async function runTurn(
   system: string,
   history: ModelMessage[],
   prompt: string,
+  outputDir: string,
 ): Promise<string> {
   history.push({ role: 'user', content: prompt });
   contextNow = (contextNow ?? estimateTokens(system)) + estimateTokens(prompt);
-  checkContext();
+  if (overThreshold()) {
+    const compacted = await compaction(system, history, outputDir);
+    if (compacted) history.splice(0, history.length, ...compacted);
+  }
 
   // Updated after every API call; reported once when the model returns its final answer.
   let last = { input: 0, output: 0, toolResults: 0 };
+  // Set when compaction happens mid-turn: the compacted messages, and how many response
+  // messages they already include, so `history` can be rebuilt from them at the end.
+  let midTurn: { messages: ModelMessage[]; responseCount: number } | undefined;
 
   const result = await generateText({
     model: MODEL,
@@ -119,6 +147,15 @@ async function runTurn(
     messages: history,
     tools,
     stopWhen: stepCountIs(MAX_TOOL_STEPS),
+    // Runs before every step after the first. Messages returned here replace the step's
+    // messages and carry forward to later steps.
+    prepareStep: async ({ stepNumber, messages, responseMessages }) => {
+      if (stepNumber === 0 || !overThreshold()) return undefined;
+      const compacted = await compaction(system, messages, outputDir);
+      if (!compacted) return undefined;
+      midTurn = { messages: compacted, responseCount: responseMessages.length };
+      return { messages: compacted };
+    },
     // Each step is one API call. Its input and output counts are exact; the tool results it
     // produced aren't counted until the next call sends them, so estimate those at ~4 chars/token.
     onStepEnd: (step) => {
@@ -127,7 +164,6 @@ async function runTurn(
       const toolResults = step.toolResults.length ? estimateTokens(JSON.stringify(step.toolResults)) : 0;
       contextNow = input + output + toolResults;
       last = { input, output, toolResults };
-      checkContext();
     },
     onToolExecutionStart: ({ toolCall }) => {
       trace(`→ ${toolCall.toolName} ${preview(toolCall.input)}`);
@@ -141,7 +177,13 @@ async function runTurn(
       }
     },
   });
-  history.push(...result.responseMessages);
+  if (midTurn) {
+    // responseMessages still holds everything from this turn, including what was summarized.
+    const after = result.responseMessages.slice(midTurn.responseCount);
+    history.splice(0, history.length, ...midTurn.messages, ...after);
+  } else {
+    history.push(...result.responseMessages);
+  }
   process.stderr.write(
     `[usage] input ${last.input} + output ${last.output}` +
       (last.toolResults ? ` + ~${last.toolResults} tool results (est.)` : '') +
@@ -166,12 +208,13 @@ async function main(): Promise<void> {
   //gives back the file structure of the repo
   const repositoryContext = buildRepositoryContext(repositoryRoot);
   // Exactly what goes into the system prompt; built once, sent on every step.
-  const tools = createToolset(repositoryRoot);
+  const outputDir = newOutputDir();
+  const tools = createToolset(repositoryRoot, outputDir);
   const system = `${SYSTEM_PROMPT}\n\n${repositoryContext}`;
   const history: ModelMessage[] = [];
 
   if (args.prompt !== undefined) {
-    const answer = await runTurn(tools, system, history, args.prompt);
+    const answer = await runTurn(tools, system, history, args.prompt, outputDir);
     if (!answer) {
       process.stdout.write('No answer returned.\n');
       process.exitCode = 1;
@@ -194,7 +237,7 @@ async function main(): Promise<void> {
         break;
       }
 
-      const answer = await runTurn(tools, system, history, prompt);
+      const answer = await runTurn(tools, system, history, prompt, outputDir);
       if (!answer) {
         process.stdout.write('No answer returned.\n');
         break;

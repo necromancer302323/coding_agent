@@ -19,7 +19,7 @@ type Args = Record<string, unknown>;
 
 interface ToolContext {
   root: string;
-  // Full output of commands whose output was cut. Created on first use; read_file may read it.
+  // Saved command output and compaction transcripts. Created on first use; read_file may read it.
   outputDir: string;
   commandCount: number;
 }
@@ -30,12 +30,19 @@ interface ToolContext {
  * independent calls can be awaited concurrently; writes to the same path
  * are not coordinated.
  */
-export function createToolset(root: string): ToolSet {
-  const ctx: ToolContext = {
-    root,
-    outputDir: join(tmpdir(), `coding-agent-${randomUUID().slice(0, 8)}`),
-    commandCount: 0,
-  };
+// Folder for files the model may read back with read_file: saved command output, and the
+// transcripts compaction writes. Created on first use, deleted when the agent exits.
+export function newOutputDir(): string {
+  return join(tmpdir(), `coding-agent-${randomUUID().slice(0, 8)}`);
+}
+
+// The agent's own working notes (goal, user instructions, key facts, progress). Compaction
+// reads this file so those points survive summarization.
+export const notesPath = (outputDir: string): string => join(outputDir, 'notes.md');
+const MAX_NOTES_CHARS = 12_000;
+
+export function createToolset(root: string, outputDir = newOutputDir()): ToolSet {
+  const ctx: ToolContext = { root, outputDir, commandCount: 0 };
   // 'exit' handlers must be synchronous. index.ts turns SIGINT/SIGTERM into an exit so this runs.
   process.once('exit', () => rmSync(ctx.outputDir, { recursive: true, force: true }));
   return {
@@ -112,6 +119,22 @@ export function createToolset(root: string): ToolSet {
         additionalProperties: false,
       } as JSONSchema7),
       execute: (args) => editFileTool(root, args),
+    }),
+    update_notes: tool({
+      description:
+        `Save your notes file: a private scratchpad (${notesPath(outputDir)}, outside the repository) where you record what you must not forget during this task. It starts empty; the first call creates it. Each call replaces the whole file with the given text, so always send the complete notes (at most ${MAX_NOTES_CHARS} characters). Keep in it: the goal, every instruction and constraint the user gave (in their words), key facts about the repository, decisions, progress and next steps. When older conversation is summarized to save context, these notes are kept word for word and guide the summary. Read them back with read_file at that path.`,
+      inputSchema: jsonSchema<Args>({
+        type: 'object',
+        properties: {
+          content: {
+            type: 'string',
+            description: 'The full notes, in Markdown.',
+          },
+        },
+        required: ['content'],
+        additionalProperties: false,
+      } as JSONSchema7),
+      execute: (args) => updateNotesTool(ctx, args),
     }),
     run_command: tool({
       description:
@@ -249,6 +272,22 @@ export async function editFileTool(root: string, args: Args): Promise<string> {
     }
     await writeFile(target, updated, 'utf8');
     return `Edited ${relative(root, target)} (${replacements} replacement${replacements === 1 ? '' : 's'}).`;
+  } catch (error) {
+    return `Error: ${messageOf(error)}`;
+  }
+}
+
+export async function updateNotesTool(ctx: ToolContext, args: Args): Promise<string> {
+  try {
+    if (typeof args.content !== 'string' || !args.content.trim()) {
+      throw new Error('"content" must be a non-empty string');
+    }
+    if (args.content.length > MAX_NOTES_CHARS) {
+      throw new Error(`notes are too long (${args.content.length} > ${MAX_NOTES_CHARS} characters); keep only what matters`);
+    }
+    await mkdir(ctx.outputDir, { recursive: true });
+    await writeFile(notesPath(ctx.outputDir), args.content, 'utf8');
+    return `Notes saved (${args.content.length} characters).`;
   } catch (error) {
     return `Error: ${messageOf(error)}`;
   }

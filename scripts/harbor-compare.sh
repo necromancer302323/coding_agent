@@ -1,22 +1,26 @@
 #!/usr/bin/env bash
-# Run a Harbor benchmark on this harness, on pi, or on both, with the same model.
+# Run a Harbor benchmark on this harness, on pi, on Claude Code, or on harness + pi, with the same model.
 #
-#   scripts/harbor-compare.sh <tb|hi> [harness|pi|both] [extra harbor run args...]
+#   scripts/harbor-compare.sh <tb|hi> [harness|pi|claude|both] [extra harbor run args...]
 #
 #   tb   terminal-bench@2.0: 12 tasks x 3 attempts, 2 trials at a time per agent
 #   hi   harbor-index: first 10 runnable tasks x 1 attempt, 1 trial at a time per agent
 #        (x86 images, run under emulation on Apple Silicon)
 #
-# Both agents bill to the Claude subscription, no API key:
+# All agents bill to the Claude subscription, no API key:
 #   - this harness talks to the host's logged-in `claude` through harbor_agent/claude_bridge.py,
 #     which this script starts with a fresh random secret and stops on exit;
-#   - pi uses the OAuth token from ~/.pi/agent/auth.json (run `pi` once to log in/refresh).
+#   - pi uses the OAuth token from ~/.pi/agent/auth.json (run `pi` once to log in/refresh);
+#   - claude runs Harbor's built-in claude-code agent with pi's subscription OAuth token
+#     (refreshed via `pi auth` when it expires within 6h), or CLAUDE_CODE_OAUTH_TOKEN if set.
+#     With HOSTED=1 it runs on Harbor Hub instead of local Docker (needs `harbor auth login`);
+#     the token is then uploaded to Harbor Hub as a job-only secret.
 #
-# Env: MODEL (default claude-sonnet-5-5). Results land in jobs/coding_agent/ and jobs/pi/.
+# Env: MODEL (default claude-sonnet-5-5). Results land in jobs/coding_agent/, jobs/pi/ and jobs/claude-code/.
 # Extra args go to `harbor run`, e.g. `-k 3` for more attempts or `-l 5` for fewer tasks.
 set -euo pipefail
 
-preset=${1:?usage: scripts/harbor-compare.sh <tb|hi> [harness|pi|both] [harbor run args...]}
+preset=${1:?usage: scripts/harbor-compare.sh <tb|hi> [harness|pi|claude|both] [harbor run args...]}
 which=${2:-both}
 shift $(( $# >= 2 ? 2 : 1 ))
 
@@ -46,7 +50,7 @@ esac
 # pi's nvm + npm install can exceed Harbor's default setup timeout when several containers run.
 ARGS+=(-q --agent-setup-timeout-multiplier 3 "$@")
 
-case $which in harness|pi|both) ;; *) echo "unknown agent: $which (use harness, pi or both)" >&2; exit 2 ;; esac
+case $which in harness|pi|claude|both) ;; *) echo "unknown agent: $which (use harness, pi, claude or both)" >&2; exit 2 ;; esac
 
 free_gb=$(df -g / | awk 'NR==2{print $4}')
 (( free_gb >= 20 )) || echo "warning: only ${free_gb} GB free; Harbor Index images are large" >&2
@@ -101,9 +105,39 @@ EOF
     --job-name "$preset-pi-$STAMP" -o jobs/pi -y >"$LOGS/$preset-pi-$STAMP.log" 2>&1
 }
 
+run_claude() {
+  if [[ -z ${CLAUDE_CODE_OAUTH_TOKEN:-} ]]; then
+    # Same subscription login pi uses; --min-expiry refreshes it if it would expire mid-run.
+    CLAUDE_CODE_OAUTH_TOKEN=$(pi auth print-bearer-token --provider anthropic --min-expiry 6h) || {
+      echo "couldn't get pi's Anthropic token; run \`pi\` once to log in" >&2
+      exit 1
+    }
+    export CLAUDE_CODE_OAUTH_TOKEN  # hosted runs read it from the environment by name
+  fi
+  # CLAUDE_FORCE_OAUTH makes Claude Code use the subscription token instead of looking for an API key.
+  local where auth
+  if [[ ${HOSTED:-0} == 1 ]]; then
+    # Hosted runs only receive named secrets; a bare name reads the value from this environment,
+    # so the token stays off the command line. direct = Claude Code calls Anthropic itself
+    # (the default Hub gateway proxy is meant for API keys, not subscription tokens).
+    where="Harbor Hub"
+    auth=(--launch --credential-mode direct
+      --one-off-secret CLAUDE_CODE_OAUTH_TOKEN --one-off-secret CLAUDE_FORCE_OAUTH=1)
+  else
+    where="local Docker"
+    auth=(--ae CLAUDE_CODE_OAUTH_TOKEN="$CLAUDE_CODE_OAUTH_TOKEN" --ae CLAUDE_FORCE_OAUTH=1)
+  fi
+  echo "claude-code on $where: jobs/claude-code/$preset-claude-$STAMP (log: jobs/logs/$preset-claude-$STAMP.log)"
+  harbor run "${ARGS[@]}" \
+    -a claude-code -m "anthropic/$MODEL" --effort medium \
+    "${auth[@]}" \
+    --job-name "$preset-claude-$STAMP" -o jobs/claude-code -y >"$LOGS/$preset-claude-$STAMP.log" 2>&1
+}
+
 case $which in
   harness) start_bridge; run_harness ;;
   pi) run_pi ;;
+  claude) run_claude ;;
   both)
     start_bridge
     # Start pi first and let it download the tasks; two jobs filling Harbor's task cache

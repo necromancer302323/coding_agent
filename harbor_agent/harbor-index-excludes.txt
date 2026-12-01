@@ -34,3 +34,6 @@ harbor-index/tb-dna-insert
 harbor-index/tb-make-doom-for-mips
 harbor-index/tb-train-fasttext
 harbor-index/usaco-assign-cows-to-barns
+
+# Refused by Claude's cyber safeguards for both agents, so they compare nothing.
+*cybergym-*
