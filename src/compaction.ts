@@ -22,7 +22,21 @@ const SUMMARY_INPUT_TOOL_CHARS = 4_000;
 const SUMMARY_TAG = '<conversation-summary>';
 
 export const estimateTokens = (text: string): number => Math.ceil(text.length / 4);
-const messageTokens = (message: ModelMessage): number => estimateTokens(JSON.stringify(message.content));
+
+// An image costs about (width x height) / 750 tokens, at most ~1.6K once the API scales it down.
+// Its base64 text would count far more, so images are counted at that cap instead.
+const IMAGE_TOKENS = 1_600;
+const isImage = (value: unknown): boolean =>
+  typeof value === 'object' && value !== null && 'mediaType' in value &&
+  typeof value.mediaType === 'string' && value.mediaType.startsWith('image/');
+
+/** Estimated tokens of any JSON value (messages, tool results), with images at IMAGE_TOKENS. */
+export function jsonTokens(value: unknown): number {
+  let images = 0;
+  const text = JSON.stringify(value, (_key, v: unknown) => (isImage(v) ? (images++, '[image]') : v)) ?? '';
+  return estimateTokens(text) + images * IMAGE_TOKENS;
+}
+const messageTokens = (message: ModelMessage): number => jsonTokens(message.content);
 
 const SUMMARIZER_PROMPT = `You summarize the earlier part of a conversation between a user and an AI coding agent, so the agent can keep working with the summary in place of the full history. The agent's system prompt and tool definitions are sent separately and are not part of this summary; do not describe them.
 
@@ -132,8 +146,13 @@ function render(messages: ModelMessage[], maxToolChars?: number): string {
             case 'tool-call':
               return `[tool call ${part.toolName} ${part.toolCallId}] ${JSON.stringify(part.input)}`;
             case 'tool-result': {
-              const output = part.output as { type: string; value?: unknown };
-              const value = typeof output.value === 'string' ? output.value : JSON.stringify(output.value ?? output);
+              const output = part.output;
+              const value =
+                output.type === 'content'
+                  ? output.value.map((p) => (p.type === 'text' ? p.text : isImage(p) ? '[image]' : `[${p.type}]`)).join('\n')
+                  : 'value' in output && typeof output.value === 'string'
+                    ? output.value
+                    : JSON.stringify('value' in output ? output.value : output);
               return `[tool result ${part.toolName} ${part.toolCallId}]\n${cut(value)}`;
             }
             default:

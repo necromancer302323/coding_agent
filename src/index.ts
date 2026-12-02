@@ -2,7 +2,7 @@
 import { generateText, stepCountIs } from 'ai';
 import type { ModelMessage, ToolSet } from 'ai';
 import { MODEL } from './claude-cli-model.ts';
-import { compact, estimateTokens } from './compaction.ts';
+import { compact, estimateTokens, jsonTokens } from './compaction.ts';
 import {
   buildRepositoryContext,
   promptRepositoryPath,
@@ -11,6 +11,7 @@ import {
 import { createPromptReader } from './prompt-reader.ts';
 import { readFile } from 'node:fs/promises';
 import { createToolset, newOutputDir, notesPath } from './tools.ts';
+import type { ImageResult } from './tools.ts';
 
 const MAX_TOOL_STEPS = 50;
 
@@ -70,7 +71,13 @@ function trace(line: string): void {
 }
 
 function stringify(value: unknown): string {
-  return typeof value === 'string' ? value : JSON.stringify(value) ?? String(value);
+  if (typeof value === 'string') return value;
+  // read_file's image result: show what it is, not the base64.
+  if (typeof value === 'object' && value !== null && 'type' in value && value.type === 'image' && 'path' in value) {
+    const { path, mediaType, bytes } = value as unknown as ImageResult;
+    return `[image ${path}, ${mediaType}, ${bytes} bytes]`;
+  }
+  return JSON.stringify(value) ?? String(value);
 }
 
 function preview(value: unknown): string {
@@ -113,7 +120,7 @@ async function compaction(
   // `system` isn't added to the messages on purpose: generateText gets it separately on every
   // call and puts it first, so the model sees system prompt -> summary -> recent tail. Adding it
   // here as well would send it twice. Estimated until the next call reports the exact input size.
-  contextNow = estimateTokens(system) + estimateTokens(JSON.stringify(result.messages));
+  contextNow = estimateTokens(system) + jsonTokens(result.messages);
   process.stderr.write(
     `[compaction] summarized ${result.summarizedCount} messages: context_now ${before} -> ~${contextNow}` +
       ` (transcript: ${result.transcriptPath}; notes: ${notes ? `${notes.length} chars` : 'none'})\n`,
@@ -161,7 +168,7 @@ async function runTurn(
     onStepEnd: (step) => {
       const input = step.usage.inputTokens ?? 0;
       const output = step.usage.outputTokens ?? 0;
-      const toolResults = step.toolResults.length ? estimateTokens(JSON.stringify(step.toolResults)) : 0;
+      const toolResults = step.toolResults.length ? jsonTokens(step.toolResults) : 0;
       contextNow = input + output + toolResults;
       last = { input, output, toolResults };
     },

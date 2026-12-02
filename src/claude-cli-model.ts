@@ -73,14 +73,37 @@ const withoutDialect = ({ $schema, ...schema }: { $schema?: string }) => schema;
 const textOf = (parts: Array<{ type: string; text?: string }>) =>
   parts.map((part) => (part.type === 'text' ? part.text : '')).join('');
 
+type Image = { mediaType: string; data: string };
+type ToolOutput = Extract<LanguageModelV4Prompt[number], { role: 'tool' }>['content'][number] & { type: 'tool-result' };
+
+/**
+ * The conversation as JSON-ready turns. Images in tool results can't go inside the JSON text,
+ * so each one is replaced by a placeholder ("[image 1 ...]") and collected in `images`, to be
+ * sent as real image blocks after the JSON.
+ */
 function transcript(prompt: LanguageModelV4Prompt) {
-  return prompt.flatMap((message): Array<Record<string, unknown>> => {
+  const images: Image[] = [];
+  const resultOf = (output: ToolOutput['output']): unknown => {
+    if (output.type !== 'content') return 'value' in output ? output.value : output;
+    return output.value
+      .map((part) => {
+        if (part.type === 'text') return part.text;
+        if (part.type === 'file' && part.mediaType.startsWith('image/') && part.data.type === 'data') {
+          const { data } = part.data;
+          images.push({ mediaType: part.mediaType, data: typeof data === 'string' ? data : Buffer.from(data).toString('base64') });
+          return `[image ${images.length}, attached after the conversation JSON]`;
+        }
+        return `[${part.type} not shown]`;
+      })
+      .join('\n');
+  };
+  const turns = prompt.flatMap((message): Array<Record<string, unknown>> => {
     if (message.role === 'system') return [];
     if (message.role === 'user') return [{ role: 'user', content: textOf(message.content) }];
     if (message.role === 'tool') {
       return message.content.flatMap((part) =>
         part.type === 'tool-result'
-          ? [{ role: 'tool', id: part.toolCallId, name: part.toolName, result: 'value' in part.output ? part.output.value : part.output }]
+          ? [{ role: 'tool', id: part.toolCallId, name: part.toolName, result: resultOf(part.output) }]
           : [],
       );
     }
@@ -89,6 +112,19 @@ function transcript(prompt: LanguageModelV4Prompt) {
     );
     return [{ role: 'assistant', content: textOf(message.content), ...(calls.length > 0 && { tool_calls: calls }) }];
   });
+  return { turns, images };
+}
+
+// One stream-json user message: the text, then each image labelled with its number.
+function streamJsonInput(text: string, images: Image[]): string {
+  const content = [
+    { type: 'text', text },
+    ...images.flatMap((image, i) => [
+      { type: 'text', text: `Image ${i + 1}:` },
+      { type: 'image', source: { type: 'base64', media_type: image.mediaType, data: image.data } },
+    ]),
+  ];
+  return `${JSON.stringify({ type: 'user', message: { role: 'user', content } })}\n`;
 }
 
 // Flags that hand the tools to claude as native MCP tools and stop it after the first reply.
@@ -197,17 +233,22 @@ export const MODEL: LanguageModelV4 = {
       ...(functionTools.length > 0 ? [TOOL_NOTE] : []),
       CLI_NOTE,
     ].join('\n');
-    const turns = transcript(prompt);
-    const input =
+    const { turns, images } = transcript(prompt);
+    const text =
       turns.length === 1 && turns[0]?.role === 'user'
         ? String(turns[0].content)
         : `Conversation so far as JSON, oldest first. Write the assistant's next turn.\n${JSON.stringify(turns)}`;
 
     const withTools = functionTools.length > 0;
+    // Images need stream-json input, which claude only accepts together with stream-json
+    // output, as the tool path uses. Calls without tools (the summarizer) keep the placeholders.
+    const sendImages = withTools && images.length > 0;
+    const input = sendImages ? streamJsonInput(text, images) : text;
     const args = [
       ...FLAGS,
       '--system-prompt', system,
       ...(withTools ? toolArgs(functionTools) : ['--output-format', 'json']),
+      ...(sendImages ? ['--input-format', 'stream-json'] : []),
       ...(schema ? ['--json-schema', JSON.stringify(schema)] : []),
     ];
     const { stdout, stderr, exitCode } = await runClaude(args, input, abortSignal);
@@ -217,10 +258,10 @@ export const MODEL: LanguageModelV4 = {
     // last iteration is the final API call in this run, whose output we return as this step's content.
     const usage = cliUsage.iterations?.at(-1) ?? cliUsage;
     const reply = withTools ? (parsed as Reply) : undefined;
-    const text = reply ? reply.text : schema ? JSON.stringify(structured_output) : result;
+    const answer = reply ? reply.text : schema ? JSON.stringify(structured_output) : result;
     const calls = reply?.tool_calls ?? [];
     const content: LanguageModelV4Content[] = [
-      ...(text ? [{ type: 'text' as const, text }] : []),
+      ...(answer ? [{ type: 'text' as const, text: answer }] : []),
       ...calls.map(({ name, input }) => ({
         type: 'tool-call' as const,
         toolCallId: crypto.randomUUID(),

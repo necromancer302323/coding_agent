@@ -3,11 +3,30 @@ import { randomUUID } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { jsonSchema, tool } from 'ai';
 import type { JSONSchema7, ToolSet } from 'ai';
 
 const MAX_FILE_BYTES = 1_000_000;
+// Images read_file returns as images, by extension. The API caps one image at 5 MB of base64,
+// which is about 3.75 MB of file.
+const IMAGE_TYPES: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+};
+const MAX_IMAGE_BYTES = 3_750_000;
+
+// What read_file returns for an image; toModelOutput turns it into an image the model sees.
+export interface ImageResult {
+  type: 'image';
+  path: string;
+  mediaType: string;
+  bytes: number;
+  data: string; // base64
+}
 // What one tool result may put into the context (~4 chars per token).
 const MAX_CONTENT_CHARS = 40_000;
 const COMMAND_TIMEOUT_MS = 120_000;
@@ -48,7 +67,7 @@ export function createToolset(root: string, outputDir = newOutputDir()): ToolSet
   return {
     read_file: tool({
       description:
-        `Read a text file from the current repository and return its contents. Works for source, config, and docs such as .ts, .tsx, .js, .jsx, .json, .md, .css, .py. Use a path relative to the repository root, or the absolute path of a saved command output. At most ${MAX_CONTENT_CHARS} characters come back per call; a longer file is cut at a line boundary and the result says which offset to pass to read the rest.`,
+        `Read a file from the current repository. Text files (source, config, docs such as .ts, .tsx, .js, .jsx, .json, .md, .css, .py) come back as text; images (.png, .jpg, .jpeg, .gif, .webp, up to ${MAX_IMAGE_BYTES} bytes) come back as the image itself, so you can look at it. Use a path relative to the repository root, or the absolute path of a saved command output. At most ${MAX_CONTENT_CHARS} characters of text come back per call; a longer file is cut at a line boundary and the result says which offset to pass to read the rest. offset and limit apply to text only.`,
       inputSchema: jsonSchema<Args>({
         type: 'object',
         properties: {
@@ -71,6 +90,17 @@ export function createToolset(root: string, outputDir = newOutputDir()): ToolSet
         additionalProperties: false,
       } as JSONSchema7),
       execute: (args) => readFileTool(ctx, args),
+      // Text goes to the model as text; an image goes as an image part with a short caption.
+      toModelOutput: ({ output }) =>
+        typeof output === 'string'
+          ? { type: 'text', value: output }
+          : {
+              type: 'content',
+              value: [
+                { type: 'text', text: `Image ${output.path} (${output.mediaType}, ${output.bytes} bytes):` },
+                { type: 'file', mediaType: output.mediaType, data: { type: 'data', data: output.data } },
+              ],
+            },
     }),
     write_file: tool({
       description:
@@ -155,11 +185,19 @@ export function createToolset(root: string, outputDir = newOutputDir()): ToolSet
   };
 }
 
-export async function readFileTool(ctx: ToolContext, args: Args): Promise<string> {
+export async function readFileTool(ctx: ToolContext, args: Args): Promise<string | ImageResult> {
   try {
     const target = resolveReadable(ctx, args.path);
     const stats = await stat(target);
     if (!stats.isFile()) throw new Error(`not a file: ${requestedPath(args.path)}`);
+    const mediaType = IMAGE_TYPES[extname(target).toLowerCase()];
+    if (mediaType) {
+      if (stats.size > MAX_IMAGE_BYTES) {
+        throw new Error(`image is too large (max ${MAX_IMAGE_BYTES} bytes): ${requestedPath(args.path)}`);
+      }
+      const data = (await readFile(target)).toString('base64');
+      return { type: 'image', path: requestedPath(args.path), mediaType, bytes: stats.size, data };
+    }
     if (stats.size > MAX_FILE_BYTES && !isInside(ctx.outputDir, target)) {
       throw new Error(`file is too large (max ${MAX_FILE_BYTES} bytes): ${requestedPath(args.path)}`);
     }
